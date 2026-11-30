@@ -17,11 +17,6 @@ on:
       - '.github/workflows/publish.yml'
   workflow_dispatch:
 
-permissions:
-  contents: write   # pool-assets.sh uploads the packages as release assets
-  pages: write
-  id-token: write
-
 concurrency:
   group: publish-repository
   cancel-in-progress: false
@@ -31,9 +26,11 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: registry.fedoraproject.org/fedora:44
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: write   # pool-assets.sh uploads the packages as release assets
+    outputs:
+      pages_artifact_name: ${{ steps.pages_artifact.outputs.name }}
+      pages_artifact_id: ${{ steps.pages_upload.outputs.artifact_id }}
     steps:
       - name: Install packaging tooling
         run: |
@@ -164,11 +161,57 @@ jobs:
       # Everything Pages serves, in one artifact. The ceiling is 1 GB, which is
       # what prune.sh above is sized against: one whatsapp-desktop version is
       # ~250 MB across rpm + deb + arch.
+      - name: Name the Pages artifact for this attempt
+        id: pages_artifact
+        run: printf 'name=github-pages-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
       - name: Package the site
+        id: pages_upload
         uses: actions/upload-pages-artifact@v3
         with:
+          name: ${{ steps.pages_artifact.outputs.name }}
           path: docs
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      # Artifact upload can finish before the run's artifact list includes it.
+      # A deploy-only retry uses the outputs from the successful packaging job.
+      - name: Wait for the Pages artifact to be listed
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_ARTIFACT_NAME: ${{ needs.publish.outputs.pages_artifact_name }}
+          PAGES_ARTIFACT_ID: ${{ needs.publish.outputs.pages_artifact_id }}
+        run: |
+          if [[ -z "$PAGES_ARTIFACT_NAME" || -z "$PAGES_ARTIFACT_ID" ]]; then
+            echo '::error::The packaging job did not return a Pages artifact.'
+            exit 1
+          fi
+          for attempt in {1..18}; do
+            artifact_ids=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+              -f name="$PAGES_ARTIFACT_NAME" \
+              --jq '.artifacts[] | select(.expired == false) | .id') || artifact_ids=
+            if [[ "$artifact_ids" == "$PAGES_ARTIFACT_ID" ]]; then
+              echo "Pages artifact $PAGES_ARTIFACT_NAME ($PAGES_ARTIFACT_ID) is listed."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Pages artifact $PAGES_ARTIFACT_NAME ($PAGES_ARTIFACT_ID) was not listed after 18 checks."
+          exit 1
 
       - name: Deploy to Pages
         id: deploy
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.publish.outputs.pages_artifact_name }}
